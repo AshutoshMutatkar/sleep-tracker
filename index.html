@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sleep Log</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Mono:ital,wght@0,300;0,400;1,300&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getFirestore, collection, doc, setDoc, getDocs, deleteDoc, query, orderBy }
+    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyBfIXypaVhitCSU7cVN1GaDHPwBT5AWtgc",
+    authDomain: "sleep-tracker-160c5.firebaseapp.com",
+    databaseURL: "https://sleep-tracker-160c5-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "sleep-tracker-160c5",
+    storageBucket: "sleep-tracker-160c5.firebasestorage.app",
+    messagingSenderId: "734775974247",
+    appId: "1:734775974247:web:5a43849fe46d86195eb7c2"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  // ── Settings ───────────────────────────────────────────────
+  let SLEEP_GOAL = parseFloat(localStorage.getItem('sleep_goal') || '8');
+  let CHART_RANGE = parseInt(localStorage.getItem('chart_range') || '14');
+
+  window.saveGoal = function() {
+    const val = parseFloat(document.getElementById('goalInput').value);
+    if (isNaN(val) || val < 1 || val > 12) { showToast('Enter a valid goal (1–12 hrs)', true); return; }
+    SLEEP_GOAL = val;
+    localStorage.setItem('sleep_goal', val);
+    document.getElementById('goalDisplay').textContent = val;
+    showToast(`Goal set to ${val} hrs`);
+    const data = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    updateStats(data); renderInsights(data);
+    const activePanel = document.querySelector('.panel.active');
+    if (activePanel && activePanel.id === 'panel-chart') renderChart(data);
+  }
+
+  window.setRange = function(n, el) {
+    CHART_RANGE = n;
+    localStorage.setItem('chart_range', n);
+    document.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+    el.classList.add('active');
+    const data = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    renderChart(data);
+  }
+
+  // ── User code ──────────────────────────────────────────────
+  function generateCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    return Array.from({length: 6}, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  }
+
+  let USER_CODE = localStorage.getItem('sleep_user_code');
+  if (!USER_CODE) {
+    USER_CODE = generateCode();
+    localStorage.setItem('sleep_user_code', USER_CODE);
+  }
+  document.getElementById('userCode').textContent = USER_CODE;
+
+  function userRef() {
+    return collection(db, 'users', USER_CODE, 'entries');
+  }
+
+  // ── Load all entries from Firestore ───────────────────────
+  async function loadData() {
+    try {
+      const q = query(userRef(), orderBy('date'));
+      const snap = await getDocs(q);
+      const data = snap.docs.map(d => d.data());
+      localStorage.setItem('sleep_cache', JSON.stringify(data));
+      return data;
+    } catch(e) {
+      console.warn('Firestore unavailable, using cache', e);
+      return JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    }
+  }
+
+  async function saveEntry(entry) {
+    await setDoc(doc(db, 'users', USER_CODE, 'entries', entry.date), entry);
+    const cache = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    const idx = cache.findIndex(e => e.date === entry.date);
+    if (idx >= 0) cache[idx] = entry; else cache.push(entry);
+    cache.sort((a,b) => a.date.localeCompare(b.date));
+    localStorage.setItem('sleep_cache', JSON.stringify(cache));
+  }
+
+  async function removeEntry(date) {
+    await deleteDoc(doc(db, 'users', USER_CODE, 'entries', date));
+    const cache = JSON.parse(localStorage.getItem('sleep_cache') || '[]').filter(e => e.date !== date);
+    localStorage.setItem('sleep_cache', JSON.stringify(cache));
+  }
+
+  // ── Switch user code ───────────────────────────────────────
+  window.switchCode = async function() {
+    const code = document.getElementById('codeInput').value.trim().toUpperCase();
+    if (code.length < 4) { showToast('Enter a valid code', true); return; }
+    USER_CODE = code;
+    localStorage.setItem('sleep_user_code', USER_CODE);
+    document.getElementById('userCode').textContent = USER_CODE;
+    showToast('Switched to ' + USER_CODE);
+    await refresh();
+  }
+
+  // ── Helpers ────────────────────────────────────────────────
+  function calcHours(bed, wake) {
+    const [bh, bm] = bed.split(':').map(Number);
+    const [wh, wm] = wake.split(':').map(Number);
+    let bedM = bh * 60 + bm, wakeM = wh * 60 + wm;
+    if (wakeM <= bedM) wakeM += 1440;
+    return Math.round((wakeM - bedM) / 60 * 100) / 100;
+  }
+
+  function timeToDecimal(t) {
+    if (!t) return null;
+    const [h, m] = t.split(':').map(Number);
+    return h + m / 60;
+  }
+
+  function showToast(msg, isError = false) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.background = isError ? 'var(--danger)' : 'var(--accent)';
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2800);
+  }
+
+  function setLoading(on) {
+    document.getElementById('loadingBar').style.opacity = on ? '1' : '0';
+  }
+
+  // ── Log sleep ──────────────────────────────────────────────
+  window.logSleep = async function() {
+    const date = document.getElementById('inputDate').value;
+    const bed  = document.getElementById('inputBed').value;
+    const wake = document.getElementById('inputWake').value;
+    if (!date || !bed || !wake) { showToast('Fill in all fields.', true); return; }
+    const hours = calcHours(bed, wake);
+    if (hours <= 0 || hours > 24) { showToast('Check your times.', true); return; }
+
+    const cache = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    const exists = cache.find(e => e.date === date);
+    if (exists && !confirm(`Entry for ${date} exists. Overwrite?`)) return;
+
+    setLoading(true);
+    try {
+      await saveEntry({ date, bed, wake, hours });
+      showToast(`Logged ${hours} hrs for ${date}`);
+      document.getElementById('inputBed').value = '';
+      document.getElementById('inputWake').value = '';
+      await refresh();
+    } catch(e) {
+      showToast('Save failed — check connection', true);
+    }
+    setLoading(false);
+  }
+
+  window.deleteEntry = async function(date) {
+    if (!confirm(`Delete entry for ${date}?`)) return;
+    setLoading(true);
+    await removeEntry(date);
+    showToast('Entry deleted.');
+    await refresh();
+    setLoading(false);
+  }
+
+  // ── Import CSV ─────────────────────────────────────────────
+  window.importCSV = async function(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async function(e) {
+      const lines = e.target.result.trim().split('\n');
+      const cache = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+      const existing = new Set(cache.map(e => e.date));
+      let imported = 0;
+      setLoading(true);
+      for (const line of lines.slice(1)) {
+        const [date, bed, wake, hours] = line.trim().split(',');
+        if (!date || !bed || !wake || !hours) continue;
+        if (existing.has(date)) continue;
+        await saveEntry({ date, bed, wake, hours: parseFloat(hours) });
+        imported++;
+      }
+      showToast(`Imported ${imported} entries.`);
+      await refresh();
+      setLoading(false);
+      event.target.value = '';
+    };
+    reader.readAsText(file);
+  }
+
+  // ── Stats ──────────────────────────────────────────────────
+  function updateStats(data) {
+    const statLast  = document.getElementById('statLast');
+    const statAvg   = document.getElementById('statAvg');
+    const statTotal = document.getElementById('statTotal');
+    const streakText = document.getElementById('streakText');
+
+    statTotal.textContent = data.length;
+    if (data.length === 0) {
+      statLast.innerHTML = '—<span class="stat-unit">hrs</span>';
+      statAvg.innerHTML  = '—<span class="stat-unit">hrs</span>';
+      streakText.textContent = 'start tracking tonight.';
+      return;
+    }
+
+    const last = data[data.length - 1];
+    statLast.className = `stat-value ${last.hours >= SLEEP_GOAL ? 'good' : 'bad'}`;
+    statLast.innerHTML = `${last.hours}<span class="stat-unit">hrs</span>`;
+
+    const recent = data.slice(-7);
+    const avg = Math.round(recent.reduce((s,e) => s + e.hours, 0) / recent.length * 100) / 100;
+    statAvg.className = `stat-value ${avg >= SLEEP_GOAL ? 'good' : 'bad'}`;
+    statAvg.innerHTML = `${avg}<span class="stat-unit">hrs</span>`;
+
+    const deficit = SLEEP_GOAL - avg;
+    streakText.textContent = deficit > 0
+      ? `you're averaging ${deficit.toFixed(1)} hrs below your ${SLEEP_GOAL}hr goal.`
+      : `you're hitting your ${SLEEP_GOAL}hr goal. keep it up.`;
+  }
+
+  // ── Chart ──────────────────────────────────────────────────
+  let chartInstance = null;
+  function renderChart(data) {
+    const slice = CHART_RANGE === 0 ? data : data.slice(-CHART_RANGE);
+    const titleEl = document.getElementById('chartTitle');
+    if (titleEl) titleEl.textContent = 'Sleep Hours + Wake Time — ' + (CHART_RANGE === 0 ? 'All Time' : `Last ${CHART_RANGE} Days`);
+    const ctx = document.getElementById('sleepChart').getContext('2d');
+    if (chartInstance) chartInstance.destroy();
+    if (slice.length === 0) {
+      ctx.fillStyle = 'rgba(90,90,114,0.5)';
+      ctx.font = '14px DM Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('no data yet', ctx.canvas.width / 2, 100);
+      return;
+    }
+    chartInstance = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: slice.map(e => e.date.slice(5)),
+        datasets: [
+          {
+            label: 'Hours Slept',
+            data: slice.map(e => e.hours),
+            borderColor: '#7c6aff',
+            backgroundColor: 'rgba(124,106,255,0.08)',
+            borderWidth: 2,
+            pointBackgroundColor: slice.map(e => e.hours >= SLEEP_GOAL ? '#3ddc84' : '#ff6b6b'),
+            pointRadius: 5, pointHoverRadius: 7,
+            fill: true, tension: 0.4,
+            yAxisID: 'yHours',
+          },
+          {
+            label: 'Wake Time',
+            data: slice.map(e => timeToDecimal(e.wake)),
+            borderColor: '#f0a500',
+            backgroundColor: 'transparent',
+            borderWidth: 2, borderDash: [4,3],
+            pointBackgroundColor: '#f0a500',
+            pointRadius: 4, pointHoverRadius: 6,
+            fill: false, tension: 0.4,
+            yAxisID: 'yWake',
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            display: true,
+            labels: { color: '#5a5a72', font: { family: 'DM Mono', size: 11 }, boxWidth: 12, padding: 16 }
+          },
+          tooltip: {
+            backgroundColor: '#111118', borderColor: '#1e1e2e', borderWidth: 1,
+            titleColor: '#e8e8f0', titleFont: { family: 'Syne', weight: '700' },
+            bodyFont: { family: 'DM Mono' },
+            callbacks: {
+              label: function(ctx) {
+                if (ctx.dataset.label === 'Wake Time') {
+                  const v = ctx.raw; if (v === null) return 'Wake: —';
+                  const h = Math.floor(v), m = Math.round((v-h)*60);
+                  return `Wake: ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+                }
+                return `Sleep: ${ctx.raw}h`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            grid: { color: 'rgba(30,30,46,0.8)' },
+            ticks: { color: '#5a5a72', font: { family: 'DM Mono', size: 11 } }
+          },
+          yHours: {
+            type: 'linear', position: 'left', min: 0, max: 13,
+            grid: { color: 'rgba(30,30,46,0.8)' },
+            ticks: { color: '#7c6aff', font: { family: 'DM Mono', size: 11 }, callback: v => `${v}h` }
+          },
+          yWake: {
+            type: 'linear', position: 'right', min: 4, max: 16,
+            grid: { drawOnChartArea: false },
+            ticks: {
+              color: '#f0a500', font: { family: 'DM Mono', size: 11 },
+              callback: v => { const h=Math.floor(v),m=Math.round((v-h)*60); return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`; }
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // ── History ────────────────────────────────────────────────
+  function renderHistory(data) {
+    const list = document.getElementById('logList');
+    if (data.length === 0) {
+      list.innerHTML = '<div class="empty-state">no entries yet. log your first night.</div>';
+      return;
+    }
+    list.innerHTML = [...data].reverse().map(e => {
+      const cls = e.hours >= 7 ? 'good' : 'bad';
+      return `
+        <div class="log-item">
+          <div>
+            <div class="log-date">${e.date}</div>
+            <div class="log-times">${e.bed} → ${e.wake}</div>
+          </div>
+          <div class="log-right">
+            <div class="log-hours ${cls}">${e.hours}<span style="font-size:13px;font-weight:400;color:var(--muted)">h</span></div>
+            <button class="btn-danger" onclick="deleteEntry('${e.date}')">✕</button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  // ── Insights ───────────────────────────────────────────────
+  function getWeekData(data, weeksAgo) {
+    const now = new Date();
+    const start = new Date(now);
+    start.setDate(start.getDate() - start.getDay() - weeksAgo * 7);
+    start.setHours(0,0,0,0);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 7);
+    return data.filter(e => {
+      const d = new Date(e.date);
+      return d >= start && d < end;
+    });
+  }
+
+  function stdDev(arr) {
+    if (arr.length < 2) return 0;
+    const mean = arr.reduce((a,b) => a+b, 0) / arr.length;
+    return Math.sqrt(arr.reduce((s,v) => s + (v-mean)**2, 0) / arr.length);
+  }
+
+  function renderInsights(data) {
+    const el = document.getElementById('insightsContent');
+    if (data.length < 3) {
+      el.innerHTML = '<div class="empty-state">log at least 3 nights to see insights.</div>';
+      return;
+    }
+
+    const thisWeek = getWeekData(data, 0);
+    const lastWeek = getWeekData(data, 1);
+
+    const thisAvg = thisWeek.length ? (thisWeek.reduce((s,e) => s+e.hours,0)/thisWeek.length).toFixed(2) : null;
+    const lastAvg = lastWeek.length ? (lastWeek.reduce((s,e) => s+e.hours,0)/lastWeek.length).toFixed(2) : null;
+
+    const trend = thisAvg && lastAvg
+      ? (parseFloat(thisAvg) > parseFloat(lastAvg) ? '↑ improving' : parseFloat(thisAvg) < parseFloat(lastAvg) ? '↓ declining' : '→ steady')
+      : '— not enough data';
+    const trendColor = trend.includes('↑') ? 'var(--green)' : trend.includes('↓') ? 'var(--danger)' : 'var(--muted)';
+
+    const last7 = data.slice(-7);
+    const best  = last7.length ? last7.reduce((a,b) => a.hours > b.hours ? a : b) : null;
+    const worst = last7.length ? last7.reduce((a,b) => a.hours < b.hours ? a : b) : null;
+
+    const wakeTimes = data.slice(-14).map(e => timeToDecimal(e.wake)).filter(Boolean);
+    const wakeSD = stdDev(wakeTimes);
+    const wakeConsistency = wakeSD < 0.75 ? '🟢 Very consistent' : wakeSD < 1.5 ? '🟡 Somewhat consistent' : '🔴 Inconsistent';
+
+    const daysAbove = last7.filter(e => e.hours >= SLEEP_GOAL).length;
+    const allHours = data.map(e => e.hours);
+    const overallAvg = (allHours.reduce((a,b) => a+b,0)/allHours.length).toFixed(2);
+
+    el.innerHTML = `
+      <div class="insight-grid">
+        <div class="insight-card">
+          <div class="insight-label">This Week Avg</div>
+          <div class="insight-value ${thisAvg >= SLEEP_GOAL ? 'good' : 'bad'}">${thisAvg ? thisAvg+'h' : '—'}</div>
+        </div>
+        <div class="insight-card">
+          <div class="insight-label">Last Week Avg</div>
+          <div class="insight-value">${lastAvg ? lastAvg+'h' : '—'}</div>
+        </div>
+        <div class="insight-card">
+          <div class="insight-label">Weekly Trend</div>
+          <div class="insight-value" style="color:${trendColor};font-size:18px">${trend}</div>
+        </div>
+        <div class="insight-card">
+          <div class="insight-label">Overall Avg</div>
+          <div class="insight-value ${overallAvg >= SLEEP_GOAL ? 'good' : 'bad'}">${overallAvg}h</div>
+        </div>
+        <div class="insight-card">
+          <div class="insight-label">Best Night (7d)</div>
+          <div class="insight-value good">${best ? best.hours+'h' : '—'}</div>
+          <div class="insight-sub">${best ? best.date : ''}</div>
+        </div>
+        <div class="insight-card">
+          <div class="insight-label">Worst Night (7d)</div>
+          <div class="insight-value bad">${worst ? worst.hours+'h' : '—'}</div>
+          <div class="insight-sub">${worst ? worst.date : ''}</div>
+        </div>
+        <div class="insight-card full">
+          <div class="insight-label">Wake Time Consistency (14d)</div>
+          <div class="insight-value" style="font-size:16px">${wakeConsistency}</div>
+          <div class="insight-sub">std deviation: ${wakeSD.toFixed(2)} hrs — ${wakeSD < 0.75 ? 'your body has a rhythm.' : wakeSD < 1.5 ? 'getting there.' : 'your wake time is all over the place. fix this first.'}</div>
+        </div>
+        <div class="insight-card full">
+          <div class="insight-label">Days at or above ${SLEEP_GOAL}hrs this week</div>
+          <div class="insight-value">${daysAbove} <span style="font-size:14px;color:var(--muted)">/ ${last7.length} days logged</span></div>
+          <div class="insight-sub">${daysAbove >= 5 ? 'solid week.' : daysAbove >= 3 ? 'more than half. keep pushing.' : 'most nights under your goal. focus on your bedtime.'}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ── Tab switching ──────────────────────────────────────────
+  window.switchTab = function(tab, el) {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    el.classList.add('active');
+    document.getElementById('panel-' + tab).classList.add('active');
+    const data = JSON.parse(localStorage.getItem('sleep_cache') || '[]');
+    if (tab === 'chart')    renderChart(data);
+    if (tab === 'history')  renderHistory(data);
+    if (tab === 'insights') renderInsights(data);
+  }
+
+  // ── Refresh all ────────────────────────────────────────────
+  async function refresh() {
+    setLoading(true);
+    const data = await loadData();
+    updateStats(data);
+    // re-render active panel
+    const activePanel = document.querySelector('.panel.active');
+    if (activePanel) {
+      const tab = activePanel.id.replace('panel-', '');
+      if (tab === 'chart')    renderChart(data);
+      if (tab === 'history')  renderHistory(data);
+      if (tab === 'insights') renderInsights(data);
+    }
+    setLoading(false);
+  }
+
+  // ── Init ───────────────────────────────────────────────────
+  const today = new Date().toISOString().split('T')[0];
+  document.getElementById('inputDate').value = today;
+  document.getElementById('goalInput').value = SLEEP_GOAL;
+  document.getElementById('goalDisplay').textContent = SLEEP_GOAL;
+  // Set correct active range button
+  document.querySelectorAll('.range-btn').forEach(b => {
+    const n = b.textContent === 'All' ? 0 : parseInt(b.textContent);
+    if (n === CHART_RANGE) b.classList.add('active'); else b.classList.remove('active');
+  });
+  refresh();
+</script>
+<style>
+  :root {
+    --bg: #0a0a0f;
+    --surface: #111118;
+    --border: #1e1e2e;
+    --accent: #7c6aff;
+    --green: #3ddc84;
+    --text: #e8e8f0;
+    --muted: #5a5a72;
+    --danger: #ff6b6b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: 'DM Mono', monospace;
+    min-height: 100vh; padding: 40px 24px;
+  }
+  body::before {
+    content: ''; position: fixed; inset: 0;
+    background-image:
+      linear-gradient(rgba(124,106,255,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(124,106,255,0.03) 1px, transparent 1px);
+    background-size: 40px 40px; pointer-events: none; z-index: 0;
+  }
+  .container { max-width: 720px; margin: 0 auto; position: relative; z-index: 1; }
+
+  /* Loading bar */
+  .loading-bar {
+    position: fixed; top: 0; left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, var(--accent), #a78bfa);
+    opacity: 0; transition: opacity 0.3s; z-index: 999;
+    animation: shimmer 1.2s infinite;
+  }
+  @keyframes shimmer { 0%{background-position:-200% 0} 100%{background-position:200% 0} }
+
+  header { margin-bottom: 48px; }
+  .header-label { font-size: 11px; letter-spacing: 0.2em; color: var(--accent); text-transform: uppercase; margin-bottom: 8px; }
+  h1 { font-family: 'Syne', sans-serif; font-size: clamp(36px,8vw,56px); font-weight: 800; line-height: 0.95; letter-spacing: -0.03em; }
+  h1 span { color: var(--accent); }
+  .subtitle { margin-top: 12px; font-size: 13px; color: var(--muted); font-style: italic; }
+
+  /* Sync bar */
+  .sync-bar {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 18px;
+    display: flex; align-items: center; gap: 12px;
+    margin-bottom: 24px; flex-wrap: wrap;
+  }
+  .sync-label { font-size: 11px; letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); }
+  .sync-code {
+    font-family: 'Syne', sans-serif; font-size: 18px; font-weight: 800;
+    color: var(--accent); letter-spacing: 0.2em; cursor: pointer;
+  }
+  .sync-code:hover { opacity: 0.8; }
+  .sync-input { flex: 1; min-width: 120px; }
+  .sync-input input {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 12px; color: var(--text); font-family: 'DM Mono', monospace;
+    font-size: 13px; outline: none; width: 100%; letter-spacing: 0.1em;
+  }
+  .sync-input input:focus { border-color: var(--accent); }
+  .btn-sync {
+    background: var(--accent); color: white; border: none; border-radius: 6px;
+    padding: 8px 14px; font-family: 'Syne', sans-serif; font-size: 12px;
+    font-weight: 700; cursor: pointer; white-space: nowrap;
+  }
+  .btn-sync:hover { background: #6a58e8; }
+  .sync-hint { font-size: 11px; color: var(--muted); font-style: italic; width: 100%; }
+
+  .stats-row { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; margin-bottom: 32px; }
+  .stat-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; transition: border-color 0.2s; }
+  .stat-card:hover { border-color: var(--accent); }
+  .stat-label { font-size: 10px; letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .stat-value { font-family: 'Syne', sans-serif; font-size: 28px; font-weight: 700; color: var(--text); }
+  .stat-value.good { color: var(--green); }
+  .stat-value.bad  { color: var(--danger); }
+  .stat-unit { font-size: 12px; color: var(--muted); margin-left: 4px; }
+
+  .tabs { display: flex; gap: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 4px; margin-bottom: 24px; }
+  .tab { flex: 1; padding: 10px; text-align: center; font-family: 'Syne', sans-serif; font-size: 13px; font-weight: 600; letter-spacing: 0.05em; color: var(--muted); border-radius: 7px; cursor: pointer; transition: all 0.2s; border: none; background: none; }
+  .tab.active { background: var(--accent); color: white; }
+  .tab:hover:not(.active) { color: var(--text); }
+
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .field { display: flex; flex-direction: column; gap: 8px; }
+  .field.full { grid-column: 1 / -1; }
+  label { font-size: 11px; letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); }
+  input[type=date], input[type=time] {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 16px; color: var(--text); font-family: 'DM Mono', monospace;
+    font-size: 14px; transition: border-color 0.2s; outline: none; width: 100%;
+  }
+  input[type=date]:focus, input[type=time]:focus { border-color: var(--accent); }
+  input::-webkit-calendar-picker-indicator { filter: invert(0.5); }
+
+  .btn { background: var(--accent); color: white; border: none; border-radius: 8px; padding: 14px 24px; font-family: 'Syne', sans-serif; font-size: 14px; font-weight: 700; letter-spacing: 0.05em; cursor: pointer; transition: all 0.2s; width: 100%; margin-top: 8px; }
+  .btn:hover { background: #6a58e8; transform: translateY(-1px); }
+  .btn-outline { background: transparent; border: 1px solid var(--accent); color: var(--accent); }
+  .btn-outline:hover { background: rgba(124,106,255,0.1); transform: translateY(-1px); }
+  .btn-danger { background: transparent; color: var(--danger); border: 1px solid rgba(255,107,107,0.3); padding: 6px 12px; border-radius: 6px; font-family: 'DM Mono', monospace; font-size: 11px; cursor: pointer; transition: all 0.2s; }
+  .btn-danger:hover { background: rgba(255,107,107,0.1); }
+
+  .toast { position: fixed; bottom: 32px; left: 50%; transform: translateX(-50%) translateY(20px); background: var(--accent); color: white; padding: 12px 24px; border-radius: 8px; font-family: 'Syne', sans-serif; font-size: 13px; font-weight: 600; opacity: 0; transition: all 0.3s; z-index: 100; pointer-events: none; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .chart-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 24px; }
+  .chart-title { font-family: 'Syne', sans-serif; font-size: 14px; font-weight: 700; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 20px; }
+
+  .log-list { display: flex; flex-direction: column; gap: 8px; }
+  .log-item { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; display: flex; align-items: center; justify-content: space-between; animation: fadeIn 0.3s ease; }
+  @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+  .log-date { font-family: 'Syne', sans-serif; font-size: 15px; font-weight: 700; }
+  .log-times { font-size: 12px; color: var(--muted); margin-top: 2px; font-style: italic; }
+  .log-hours { font-family: 'Syne', sans-serif; font-size: 22px; font-weight: 800; }
+  .log-hours.good { color: var(--green); }
+  .log-hours.bad  { color: var(--danger); }
+  .log-right { display: flex; align-items: center; gap: 16px; }
+
+  .section-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 28px; margin-bottom: 16px; }
+  .section-title { font-family: 'Syne', sans-serif; font-size: 13px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin-bottom: 20px; }
+
+  /* Insights */
+  .insight-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .insight-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+  .insight-card.full { grid-column: 1 / -1; }
+  .insight-label { font-size: 10px; letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .insight-value { font-family: 'Syne', sans-serif; font-size: 24px; font-weight: 800; color: var(--text); }
+  .insight-value.good { color: var(--green); }
+  .insight-value.bad  { color: var(--danger); }
+  .insight-sub { font-size: 11px; color: var(--muted); margin-top: 6px; font-style: italic; line-height: 1.5; }
+
+  .empty-state { text-align: center; padding: 60px 24px; color: var(--muted); font-style: italic; font-size: 14px; }
+  .range-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 6px; font-family: 'Syne', sans-serif; font-size: 12px; font-weight: 700; cursor: pointer; transition: all 0.2s; }
+  .range-btn:hover { border-color: var(--accent); color: var(--text); }
+  .range-btn.active { background: var(--accent); border-color: var(--accent); color: white; }
+
+  @media (max-width: 480px) {
+    .stats-row { grid-template-columns: 1fr 1fr; }
+    .form-grid { grid-template-columns: 1fr; }
+    .insight-grid { grid-template-columns: 1fr; }
+    .insight-card.full { grid-column: 1; }
+    .sync-bar { flex-direction: column; align-items: flex-start; }
+  }
+</style>
+</head>
+<body>
+<div class="loading-bar" id="loadingBar"></div>
+<div class="container">
+  <header>
+    <div class="header-label">// personal tracker</div>
+    <h1>Sleep<span>.</span><br>Log</h1>
+    <p class="subtitle" id="streakText">loading your data...</p>
+  </header>
+
+  <!-- Sync Bar -->
+  <div class="sync-bar">
+    <div>
+      <div class="sync-label">Your Code</div>
+      <div class="sync-code" id="userCode" title="Click to copy" onclick="navigator.clipboard.writeText(this.textContent).then(()=>showToast('Code copied!'))">——</div>
+    </div>
+    <div class="sync-input">
+      <input type="text" id="codeInput" placeholder="Enter code to sync another device" maxlength="8" style="text-transform:uppercase">
+    </div>
+    <button class="btn-sync" onclick="switchCode()">Sync →</button>
+    <div class="sync-hint">Use this code on any device to access your sleep data.</div>
+  </div>
+
+  <div class="stats-row">
+    <div class="stat-card">
+      <div class="stat-label">Last Night</div>
+      <div class="stat-value" id="statLast">—<span class="stat-unit">hrs</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">7-Day Avg</div>
+      <div class="stat-value" id="statAvg">—<span class="stat-unit">hrs</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Entries</div>
+      <div class="stat-value" id="statTotal">0</div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('log',this)">Log</button>
+    <button class="tab" onclick="switchTab('chart',this)">Chart</button>
+    <button class="tab" onclick="switchTab('history',this)">History</button>
+    <button class="tab" onclick="switchTab('insights',this)">Insights</button>
+  </div>
+
+  <!-- LOG -->
+  <div class="panel active" id="panel-log">
+    <div class="section-card">
+      <div class="section-title">New Entry</div>
+      <div class="form-grid">
+        <div class="field full"><label>Date</label><input type="date" id="inputDate"></div>
+        <div class="field"><label>Bedtime</label><input type="time" id="inputBed"></div>
+        <div class="field"><label>Wake Time</label><input type="time" id="inputWake"></div>
+      </div>
+      <button class="btn" onclick="logSleep()">Log Entry →</button>
+    </div>
+    <div class="section-card">
+      <div class="section-title">Sleep Goal</div>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:16px;font-style:italic;">Set your nightly sleep target. Currently: <span id="goalDisplay">8</span> hrs.</p>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <input type="number" id="goalInput" min="1" max="12" step="0.5" placeholder="e.g. 7.5"
+          style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 14px;color:var(--text);font-family:DM Mono,monospace;font-size:14px;outline:none;width:120px;">
+        <button class="btn" style="margin-top:0;width:auto;padding:10px 20px;" onclick="saveGoal()">Set Goal</button>
+      </div>
+    </div>
+    <div class="section-card">
+      <div class="section-title">Import from CSV</div>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:16px;font-style:italic;">Select your sleep_log.csv to import all past entries.</p>
+      <input type="file" id="csvFile" accept=".csv" style="display:none" onchange="importCSV(event)">
+      <button class="btn btn-outline" onclick="document.getElementById('csvFile').click()">Import CSV →</button>
+    </div>
+  </div>
+
+  <!-- CHART -->
+  <div class="panel" id="panel-chart">
+    <div class="chart-wrap">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:8px;">
+        <div class="chart-title" id="chartTitle" style="margin-bottom:0">Sleep Hours + Wake Time</div>
+        <div style="display:flex;gap:4px;">
+          <button class="range-btn" onclick="setRange(7,this)">7d</button>
+          <button class="range-btn active" onclick="setRange(14,this)">14d</button>
+          <button class="range-btn" onclick="setRange(30,this)">30d</button>
+          <button class="range-btn" onclick="setRange(0,this)">All</button>
+        </div>
+      </div>
+      <canvas id="sleepChart" height="200"></canvas>
+    </div>
+  </div>
+
+  <!-- HISTORY -->
+  <div class="panel" id="panel-history">
+    <div class="log-list" id="logList"></div>
+  </div>
+
+  <!-- INSIGHTS -->
+  <div class="panel" id="panel-insights">
+    <div class="section-card">
+      <div class="section-title">Weekly Analysis</div>
+      <div id="insightsContent"><div class="empty-state">loading...</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+</body>
+</html>
